@@ -1,6 +1,4 @@
-# پلاگین OpenRGB برای AULA WIN68
-
-**[English](README.md)**
+# پلاگین OpenRGB برای AULA WIN68   
 
 ![لوگوی پروژه](assets/Logo.png)
 
