@@ -36,6 +36,9 @@ public:
     void SettingsManagerUpdated(unsigned int update_reason) override;
 
 private:
+    static int HID_API_CALL OnHidEvent(hid_hotplug_callback_handle handle, hid_device_info* info,
+                                       hid_hotplug_event event, void* context);
+    void PollConnection();
     void RefreshKeyboardPreview();
     OpenRGBPluginAPIInterface* api_ = nullptr;
     std::future<void> registration_;
@@ -44,5 +47,9 @@ private:
     QWidget* widget_ = nullptr;
     QLabel* status_ = nullptr;
     QTimer* preview_timer_ = nullptr;
+    QTimer reconnect_timer_;
+    std::unique_ptr<QObject> hotplug_dispatch_;
+    hid_hotplug_callback_handle hotplug_handle_{};
+    bool watching_hotplug_ = false;
     std::vector<QPushButton*> key_buttons_;
 };

@@ -6,6 +6,8 @@ param(
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $pluginDirectory = Join-Path $projectRoot "plugin"
+$version = (Get-Content -LiteralPath (Join-Path $pluginDirectory "AulaHEPlugin.json") -Raw | ConvertFrom-Json).Version
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid plugin version: $version" }
 
 if ([string]::IsNullOrWhiteSpace($OpenRGBSource)) {
     $OpenRGBSource = Join-Path $projectRoot "vendor\openrgb-1.0"
@@ -28,7 +30,7 @@ if (-not (Test-Path (Join-Path $OpenRGBSource "OpenRGBPluginInterface.h"))) {
 
 Push-Location $pluginDirectory
 try {
-    & $qmake.Source "openrgb-aula-he.pro" "OPENRGB_SOURCE=$OpenRGBSource" "CONFIG+=release"
+    & $qmake.Source "openrgb-aula-he.pro" "OPENRGB_SOURCE=$OpenRGBSource" "VERSION=$version" "CONFIG+=release"
     if ($LASTEXITCODE -ne 0) { throw "qmake failed." }
     & $nmake.Source
     if ($LASTEXITCODE -ne 0) { throw "nmake failed." }
@@ -40,13 +42,13 @@ try {
         Write-Host "Build tree:"; Get-ChildItem -Path $pluginDirectory -Recurse -File | Select-Object FullName
         throw "Build completed but the OpenRGB-WIN68 plugin DLL was not produced."
     }
-    $hid = Join-Path $OpenRGBSource "dependencies\hidapi-hotplug-win\x64\hidapi-hotplug.dll"
-    if (-not (Test-Path -LiteralPath $hid)) { throw "Matching hidapi-hotplug.dll was not found: $hid" }
+    $fileVersion = $dll.VersionInfo.FileVersion
+    if ($fileVersion -notin @($version, "$version.0")) {
+        throw "Expected DLL file version $version, found '$fileVersion' in $($dll.FullName)."
+    }
     New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
     Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $OutputDirectory "OpenRGB-WIN68.dll") -Force
-    Copy-Item -LiteralPath $hid -Destination (Join-Path $OutputDirectory "hidapi-hotplug.dll") -Force
     Write-Host "Built plugin: $(Join-Path $OutputDirectory 'OpenRGB-WIN68.dll')"
-    Write-Host "Staged runtime: $(Join-Path $OutputDirectory 'hidapi-hotplug.dll')"
 }
 finally {
     Pop-Location

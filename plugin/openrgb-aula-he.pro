@@ -1,5 +1,6 @@
 QT += core gui widgets
 CONFIG += c++17 plugin
+win32:CONFIG += skip_target_version_ext
 TEMPLATE = lib
 TARGET = OpenRGB-WIN68
 

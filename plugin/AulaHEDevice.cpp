@@ -2,6 +2,7 @@
 #include "AulaKeymap.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <cwchar>
@@ -45,6 +46,10 @@ constexpr AulaModeDefinition AULA_MODES[] = {
 };
 
 constexpr unsigned int AULA_LED_COUNT = 68;
+constexpr unsigned int AULA_DIRECTIONS[] = {
+    MODE_DIRECTION_RIGHT, MODE_DIRECTION_LEFT, MODE_DIRECTION_UP,
+    MODE_DIRECTION_DOWN, MODE_DIRECTION_HORIZONTAL, MODE_DIRECTION_VERTICAL
+};
 static_assert(std::size(AULA_KEYS) == AULA_LED_COUNT, "WIN68 layout must have 68 keys");
 
 unsigned char ClampAulaValue(unsigned int value)
@@ -115,10 +120,7 @@ bool AulaHEDevice::Connect()
         std::array<unsigned char, 64> heartbeat{};
         heartbeat[0] = REPORT_ID;
         heartbeat[1] = 0x01;
-        if(hid_write(device_, heartbeat.data(), heartbeat.size()) == static_cast<int>(heartbeat.size()))
-            ++reports_sent_;
-        else
-            ++write_errors_;
+        if(WriteReport(heartbeat)) connected_lighting_ = ReadLighting();
     }
     hid_free_enumeration(devices);
     return device_ != nullptr;
@@ -127,6 +129,31 @@ bool AulaHEDevice::Connect()
 void AulaHEDevice::Disconnect()
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    CloseDevice();
+}
+
+void AulaHEDevice::DisconnectPath(const std::string& path)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(path == location_) CloseDevice();
+}
+
+void AulaHEDevice::ReceiveLightingEvents()
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if(!lock || !device_) return;
+    std::array<unsigned char, 64> input{};
+    for(unsigned int count = 0; count < 16; ++count)
+    {
+        const int length = hid_read_timeout(device_, input.data(), input.size(), 0);
+        if(length < 0) CloseDevice();
+        if(length <= 0) break;
+        if(auto state = ParseLighting(input, length)) connected_lighting_ = state;
+    }
+}
+
+void AulaHEDevice::CloseDevice()
+{
     if(device_)
     {
         hid_close(device_);
@@ -134,6 +161,7 @@ void AulaHEDevice::Disconnect()
     }
     has_last_report_ = false;
     page_valid_.fill(false);
+    connected_lighting_.reset();
 }
 
 bool AulaHEDevice::IsConnected() const
@@ -142,13 +170,119 @@ bool AulaHEDevice::IsConnected() const
     return device_ != nullptr;
 }
 
+std::optional<AulaHEDevice::LightingState> AulaHEDevice::ReadLighting()
+{
+    using namespace std::chrono;
+    std::array<unsigned char, 64> request{};
+    request[0] = REPORT_ID;
+    request[1] = 0x07;
+    request[2] = 0x01;
+    if(!WriteReport(request)) return std::nullopt;
+
+    const auto deadline = steady_clock::now() + milliseconds(100);
+    std::array<unsigned char, 64> response{};
+    while(steady_clock::now() < deadline)
+    {
+        const auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+        if(remaining <= 0) break;
+        const int length = hid_read_timeout(device_, response.data(), response.size(),
+                                            static_cast<int>(remaining));
+        if(length < 0)
+        {
+            CloseDevice();
+            break;
+        }
+        if(length == 0) break;
+        if(auto state = ParseLighting(response, length)) return state;
+    }
+    return std::nullopt;
+}
+
+std::optional<AulaHEDevice::LightingState> AulaHEDevice::ParseLighting(
+    const std::array<unsigned char, 64>& response, int length)
+{
+    if(length < 18 || response[0] != REPORT_ID || response[1] != 0x07 ||
+       response[2] != 0 || response[5] < 12 || response[5] > length - 6) return std::nullopt;
+
+    for(unsigned int index = 1; index < std::size(AULA_MODES); ++index)
+    {
+        const auto& definition = AULA_MODES[index];
+        if(definition.firmware_code != response[6]) continue;
+        unsigned int direction = 0;
+        if(response[15] < std::size(AULA_DIRECTIONS)) direction = AULA_DIRECTIONS[response[15]];
+        return LightingState{
+            index,
+            ClampAulaValue(response[7]),
+            ClampAulaValue(response[8]),
+            direction,
+            static_cast<unsigned int>(
+                definition.firmware_code == 10 ? MODE_COLORS_PER_LED :
+                (definition.full_color && response[16] ? MODE_COLORS_RANDOM : MODE_COLORS_MODE_SPECIFIC)),
+            ToRGBColor(response[9], response[10], response[11]),
+            ToRGBColor(response[12], response[13], response[14])
+        };
+    }
+    return std::nullopt;
+}
+
+void AulaHEDevice::RememberLighting(const LightingState& state)
+{
+    if(AULA_MODES[state.mode_index].firmware_code == 10) return;
+    remembered_mode_ = state.mode_index;
+    remembered_foreground_ = last_foreground_input_ = state.foreground;
+    remembered_background_ = last_background_input_ = state.background;
+    remembered_colors_valid_ = true;
+}
+
+void AulaHEDevice::RefreshControllerLighting()
+{
+    RGBControllerInterface* controller = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!controller_ || !connected_lighting_) return;
+        auto state = *connected_lighting_;
+        connected_lighting_.reset();
+        controller = controller_;
+        const int active = controller->GetActiveMode();
+        if(active >= 0 && static_cast<size_t>(active) < std::size(AULA_MODES) &&
+           AULA_MODES[active].firmware_code == AULA_MODES[state.mode_index].firmware_code)
+            state.mode_index = static_cast<unsigned int>(active);
+        const auto& definition = AULA_MODES[state.mode_index];
+        const bool custom = definition.firmware_code == 10;
+
+        if(active == static_cast<int>(state.mode_index) &&
+           controller->GetModeBrightness(state.mode_index) == state.brightness &&
+           (!definition.has_speed || controller->GetModeSpeed(state.mode_index) == state.speed) &&
+           (!definition.direction_flags || controller->GetModeDirection(state.mode_index) == state.direction) &&
+           controller->GetModeColorMode(state.mode_index) == state.color_mode &&
+           (custom || controller->GetModeColor(state.mode_index, 0) == state.foreground) &&
+           (!definition.has_background || controller->GetModeColor(state.mode_index, 1) == state.background)) return;
+
+        has_last_report_ = false;
+        RememberLighting(state);
+        controller->SetModeBrightness(state.mode_index, state.brightness);
+        controller->SetModeSpeed(state.mode_index, state.speed);
+        controller->SetModeDirection(state.mode_index, state.direction);
+        controller->SetModeColorMode(state.mode_index, state.color_mode);
+        if(!custom)
+        {
+            controller->SetModeColor(state.mode_index, 0, state.foreground);
+            if(definition.has_background)
+                controller->SetModeColor(state.mode_index, 1, state.background);
+        }
+        controller->SetActiveMode(state.mode_index);
+    }
+    controller->SignalUpdate(RGBCONTROLLER_UPDATE_REASON_UPDATEMODE);
+}
+
 RGBController_Setup AulaHEDevice::CreateControllerSetup()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     RGBController_Setup setup{};
     setup.name = "AULA WIN 68 HE";
     setup.vendor = "AULA";
     setup.description = "AULA WIN 68 HE RGB";
-    setup.version = "OpenRGB-AulaHE 0.7.0";
+    setup.version = "OpenRGB-WIN68 1.1.0";
     setup.location = location_;
     setup.type = DEVICE_TYPE_KEYBOARD;
     setup.flags = CONTROLLER_FLAG_VIRTUAL;
@@ -209,6 +343,21 @@ RGBController_Setup AulaHEDevice::CreateControllerSetup()
             }
         }
         setup.modes.push_back(openrgb_mode);
+    }
+
+    if(connected_lighting_)
+    {
+        const auto& state = *connected_lighting_;
+        setup.active_mode = state.mode_index;
+        auto& active = setup.modes[state.mode_index];
+        active.brightness = state.brightness;
+        active.speed = state.speed;
+        active.direction = state.direction;
+        active.color_mode = state.color_mode;
+        if(!active.colors.empty()) active.colors[0] = state.foreground;
+        if(active.colors.size() > 1) active.colors[1] = state.background;
+        RememberLighting(state);
+        connected_lighting_.reset();
     }
 
     // One real 68-LED zone prevents Apply-All from touching a fake one-LED
@@ -275,7 +424,8 @@ unsigned char AulaHEDevice::ToAulaDirection(unsigned int openrgb_direction)
 
 void AulaHEDevice::ApplySelectedMode()
 {
-    if(!controller_ || !IsConnected())
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!controller_)
     {
         return;
     }
@@ -316,11 +466,12 @@ void AulaHEDevice::ApplySelectedMode()
     // that untouched default after the first mode has been used.
     const RGBColor default_foreground = ToRGBColor(255, 255, 255);
     const RGBColor default_background = ToRGBColor(0, 0, 0);
-    if(remembered_mode_ == mode_index)
+    const RGBColor foreground_input = foreground;
+    const RGBColor background_input = background;
+    if(remembered_mode_ == mode_index && remembered_colors_valid_)
     {
-        remembered_foreground_ = foreground;
-        remembered_background_ = background;
-        remembered_colors_valid_ = true;
+        if(foreground == last_foreground_input_) foreground = remembered_foreground_;
+        if(background == last_background_input_) background = remembered_background_;
     }
     else if(remembered_colors_valid_ && foreground == default_foreground &&
             (!AULA_MODES[mode_index].has_background || background == default_background))
@@ -332,6 +483,11 @@ void AulaHEDevice::ApplySelectedMode()
         }
     }
     remembered_mode_ = mode_index;
+    last_foreground_input_ = foreground_input;
+    last_background_input_ = background_input;
+    remembered_foreground_ = foreground;
+    if(AULA_MODES[mode_index].has_background) remembered_background_ = background;
+    remembered_colors_valid_ = true;
 
     const bool full_color = AULA_MODES[mode_index].full_color &&
         controller_->GetModeColorMode(mode_index) == MODE_COLORS_RANDOM;
@@ -350,7 +506,7 @@ bool AulaHEDevice::WriteCustomColors(const RGBColor* colors, unsigned int count)
         return false;
     }
     std::array<unsigned char, 396> table{};
-    const unsigned int limit = std::min<unsigned int>(count, table.size() / 3);
+    const unsigned int limit = std::min(count, AULA_LED_COUNT);
     for(unsigned int i = 0; i < limit; ++i)
     {
         const unsigned int index = AULA_KEYS[i].firmware_index;
@@ -359,7 +515,6 @@ bool AulaHEDevice::WriteCustomColors(const RGBColor* colors, unsigned int count)
         table[index * 3 + 2] = RGBGetBValue(colors[i]);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
     if(!device_) return false;
     for(unsigned int page = 0, offset = 0; offset < table.size(); ++page, offset += 54)
     {
@@ -374,13 +529,7 @@ bool AulaHEDevice::WriteCustomColors(const RGBColor* colors, unsigned int count)
         report[4] = static_cast<unsigned char>(page & 0xFF);
         report[5] = static_cast<unsigned char>(length);
         std::copy_n(table.data() + offset, length, report.data() + 6);
-        if(hid_write(device_, report.data(), report.size()) != static_cast<int>(report.size()))
-        {
-            ++write_errors_;
-            page_valid_[page] = false;
-            return false;
-        }
-        ++reports_sent_;
+        if(!WriteReport(report)) return false;
         std::copy_n(table.data() + offset, length, last_palette_.data() + offset);
         page_valid_[page] = true;
     }
@@ -408,7 +557,6 @@ bool AulaHEDevice::WriteLighting(unsigned char firmware_mode, unsigned char brig
     report[16] = full_color ? 1 : 0;
     report[17] = 0; // power on
 
-    std::lock_guard<std::mutex> lock(mutex_);
     if(!device_)
     {
         return false;
@@ -417,15 +565,20 @@ bool AulaHEDevice::WriteLighting(unsigned char firmware_mode, unsigned char brig
     {
         return true;
     }
-    const int written = hid_write(device_, report.data(), report.size());
-    if(written == static_cast<int>(report.size()))
+    if(!WriteReport(report)) return false;
+    last_report_ = report;
+    has_last_report_ = true;
+    return true;
+}
+
+bool AulaHEDevice::WriteReport(const std::array<unsigned char, 64>& report)
+{
+    if(hid_write(device_, report.data(), report.size()) == static_cast<int>(report.size()))
     {
         ++reports_sent_;
-        last_report_ = report;
-        has_last_report_ = true;
         return true;
     }
-    has_last_report_ = false;
     ++write_errors_;
+    CloseDevice();
     return false;
 }

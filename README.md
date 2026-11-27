@@ -1,62 +1,49 @@
-# OpenRGB AULA WIN68 Plugin  **[برای زبان پارسی روی من بزن](README-Persian.md)**
+# OpenRGB AULA WIN68 Plugin
+
+**[نسخهٔ فارسی](README-Persian.md)**
 
 ![Project Logo](assets/Logo.png)
 
-Connect your AULA WIN68 HE keyboard to **OpenRGB** and sync its lighting with your other RGB devices.
+Connect your **AULA WIN68 HE** to **OpenRGB** and sync its lighting with your other RGB devices. The Windows x64 build targets OpenRGB 1.0.
 
-> [!IMPORTANT]
-> This project is still new and may contain bugs. If you find a problem, please report it in the [Issues](https://github.com/BARDIA156/OpenRGB-WIN68/issues) section.
+## Features
 
-## ✨ Features
+- Built-in lighting effects with brightness and speed controls.
+- **Direct** mode for per-key control and OpenRGBEffectsPlugin.
+- Named keys and a keyboard layout in **Toggle LED View**.
+- Automatic USB reconnection without restarting OpenRGB or rescanning devices.
+- Reads the active built-in effect and its settings from the keyboard at startup and after reconnecting.
+- Updates **Devices** when Fn shortcuts change the effect, brightness, or speed, without sending periodic lighting requests.
+- Keeps the brightness setting when lighting is toggled with **Fn+Space**.
 
-- Supports the keyboard's built-in lighting effects
+> [!NOTE]
+> Very fast per-key updates can cause missed or stuck keystrokes on this keyboard. If this happens while typing or gaming, switch to a built-in effect.
 
-- Lets you select a color for each key
-- Works with **OpenRGBEffectsPlugin**
-- Includes brightness and speed controls
-- Works alongside other devices supported by **OpenRGB**
-- Shows an accurate key layout in **Toggle LED View**
-- Easy drag-and-drop installation
-- Includes the source code and a compiled version
-
-## 🖥️ Demo Video
+## Demo video
 
 [![Watch the demo video](https://img.youtube.com/vi/DybYsERCELA/maxresdefault.jpg)](https://youtu.be/DybYsERCELA)
 
-## 🪛 Installation
+## Installation
 
-1. Download the latest version from [Releases](https://github.com/BARDIA156/OpenRGB-WIN68/releases).
-2. Extract the downloaded file.
-3. Move the extracted plugin files into the OpenRGB `plugins` folder. It is usually located here:
+1. Download the Windows x64 ZIP from [Releases](https://github.com/BARDIA156/OpenRGB-WIN68/releases) and extract it.
+2. Close OpenRGB and copy `OpenRGB-WIN68.dll` into the OpenRGB `plugins` folder (usually `C:\Program Files\OpenRGB\plugins`). Replace the previous plugin DLL if you are upgrading.
+3. Start OpenRGB and select **AULA WIN 68 HE** in **Devices**.
 
-   `C:\Program Files\OpenRGB\plugins`
+If you find a bug, please report it in [Issues](https://github.com/BARDIA156/OpenRGB-WIN68/issues).
 
-If you cannot find the OpenRGB folder, right-click the OpenRGB shortcut and select **Open file location**.
+The plugin uses `hidapi-hotplug.dll` from the OpenRGB installation. If an older plugin ZIP left a duplicate in `plugins`, only that duplicate can be removed; keep the copy beside `OpenRGB.exe`.
 
-Restart OpenRGB after installing the plugin.
+## Building from source
 
-## 🔧 Building from Source with GitHub Actions
+1. Fork this repository and enable workflows in **Actions** if prompted.
+2. Select **Build AULA WIN68 HE plugin** and click **Run workflow**.
+3. Download the ZIP from **Artifacts** after the build succeeds. The name follows `OpenRGB-WIN68-v<version>-x64`.
 
-Precompiled versions are available on the [Releases](https://github.com/BARDIA156/OpenRGB-WIN68/releases) page. If you prefer to build the plugin yourself, you can use GitHub Actions on your own fork:
+The workflow lives at `.github/workflows/build-plugin.yml` and builds against OpenRGB's `release_1.0` branch using Qt 6.8.3 and MSVC 2022.
 
-1. Fork this repository to your GitHub account.
-2. Open the **Actions** tab in your fork and enable workflows if prompted.
-3. Select the build workflow from the left sidebar.
-4. Click **Run workflow**, choose the branch, and confirm.
+## Credits
 
-5. Once the build finishes successfully, open the workflow run and download the plugin from **Artifacts**.
-
-The workflow file must be included in your fork under `.github/workflows/build-plugin.yml` and support manual runs (`workflow_dispatch`).
-
-## 🔧 Building Locally
-
-The local build guide is not available yet. The project uses the OpenRGB `release_1.0` source and Qt 6.8.3 in its GitHub Actions build. More local build instructions may be added later.
-
-## 🔎 About the Keyboard
-
-For more detailed information about the keyboard and its reverse engineering, check out [Aether-HE](https://github.com/MrWhosNexus/Aether-HE), created by **MrWhosNexus**.
-
-His work made it much easier to understand how this keyboard works. Thank you for sharing it!
+Thanks to **MrWhosNexus** for [Aether-HE](https://github.com/MrWhosNexus/Aether-HE) and the protocol research that helped make this plugin possible.
 
 ---
 

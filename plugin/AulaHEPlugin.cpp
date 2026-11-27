@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QImage>
+#include <QMetaObject>
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <chrono>
@@ -14,7 +15,7 @@ OpenRGBPluginInfo AulaHEPlugin::GetPluginInfo()
     OpenRGBPluginInfo info{};
     info.Name = "OpenRGB-WIN68";
     info.Description = "A OpenRGB Plugin That's Connect AULA WIN68 HE to OpenRGB Without OEM Software.";
-    info.Version = "1.0.0";
+    info.Version = "1.1.0";
     info.Commit = "Bardia Dehbozorgi";
     info.URL = "https://github.com/BARDIA156/OpenRGB-WIN68";
     // Keep the plugin control page out of Devices.  The physical keyboard is
@@ -37,26 +38,49 @@ void AulaHEPlugin::Load(OpenRGBPluginAPIInterface* plugin_api_ptr)
 {
     api_ = plugin_api_ptr;
     device_ = std::make_unique<AulaHEDevice>();
-    if(device_->Connect())
+    hotplug_dispatch_ = std::make_unique<QObject>();
+    watching_hotplug_ = hid_hotplug_register_callback(0x2E3C, 0xC365,
+        HID_API_HOTPLUG_EVENT_DEVICE_LEFT, 0, OnHidEvent, this, &hotplug_handle_) == 0;
+    connect(&reconnect_timer_, &QTimer::timeout, this, &AulaHEPlugin::PollConnection,
+            Qt::UniqueConnection);
+    reconnect_timer_.start(0);
+    if(preview_timer_) preview_timer_->start(250);
+}
+
+int HID_API_CALL AulaHEPlugin::OnHidEvent(hid_hotplug_callback_handle, hid_device_info* info,
+                                         hid_hotplug_event event, void* context)
+{
+    if(event != HID_API_HOTPLUG_EVENT_DEVICE_LEFT || !info || !info->path) return 0;
+    auto* plugin = static_cast<AulaHEPlugin*>(context);
+    QMetaObject::invokeMethod(plugin->hotplug_dispatch_.get(), [plugin, path = std::string(info->path)]() {
+        plugin->device_->DisconnectPath(path);
+    }, Qt::QueuedConnection);
+    return 0;
+}
+
+void AulaHEPlugin::PollConnection()
+{
+    if(reconnect_timer_.interval() == 0) reconnect_timer_.setInterval(1000);
+    device_->ReceiveLightingEvents();
+    if(device_->IsConnected())
     {
-        RGBController_Setup setup = device_->CreateControllerSetup();
-        controller_ = api_->CreateVirtualRGBController(&setup);
-        device_->AttachController(controller_);
-        // Start after the plugin scan returns to Qt's event loop, then register
-        // off the GUI thread. Effects handles device-list updates through a
-        // blocking GUI callback; this also keeps startup registration ordered.
-        QTimer::singleShot(0, this, [this]() {
-            if(!api_ || !controller_) return;
-            registration_ = std::async(std::launch::async, [this]() {
-                api_->RegisterVirtualRGBController(controller_);
-            });
-        });
-        if(status_) status_->setText("AULA WIN 68 HE connected");
+        device_->RefreshControllerLighting();
+        return;
     }
-    else if(status_)
+    if(!device_->Connect()) return;
+
+    if(controller_)
     {
-        status_->setText("AULA WIN 68 HE not found — connect it, then reload the plugin.");
+        device_->RefreshControllerLighting();
+        return;
     }
+
+    RGBController_Setup setup = device_->CreateControllerSetup();
+    controller_ = api_->CreateVirtualRGBController(&setup);
+    device_->AttachController(controller_);
+    registration_ = std::async(std::launch::async, [this]() {
+        api_->RegisterVirtualRGBController(controller_);
+    });
 }
 
 QWidget* AulaHEPlugin::GetWidget()
@@ -67,7 +91,7 @@ QWidget* AulaHEPlugin::GetWidget()
         auto* layout = new QVBoxLayout(widget_);
         status_ = new QLabel(device_ && device_->IsConnected()
                              ? "AULA WIN 68 HE connected"
-                             : "AULA WIN 68 HE not found; connect it and reload the plugin.", widget_);
+                             : "Waiting for AULA WIN 68 HE to connect.", widget_);
         layout->addWidget(status_);
         layout->addWidget(new QLabel("Click a labeled key to pick its color. Select Direct in Devices for per-key lighting.", widget_));
 
@@ -122,17 +146,24 @@ QWidget* AulaHEPlugin::GetWidget()
 
 void AulaHEPlugin::RefreshKeyboardPreview()
 {
-    if(!controller_ || !device_) return;
+    if(!device_) return;
+    const bool connected = device_->IsConnected();
     if(status_)
-        status_->setText(QString("WIN68 connected | HID reports: %1 | write errors: %2")
-                             .arg(device_->ReportsSent()).arg(device_->WriteErrors()));
+    {
+        const QString state = connected ? "WIN68 connected" : "Waiting for WIN68 USB connection";
+        const QString text = QString("%1 | HID reports: %2 | write errors: %3")
+                                 .arg(state).arg(device_->ReportsSent()).arg(device_->WriteErrors());
+        if(status_->text() != text) status_->setText(text);
+    }
+    if(!controller_ || !widget_->isVisible()) return;
     for(unsigned int i = 0; i < key_buttons_.size(); ++i)
     {
         const RGBColor color = controller_->GetZoneColor(0, i);
         const int r = RGBGetRValue(color), g = RGBGetGValue(color), b = RGBGetBValue(color);
         const bool light = (r * 299 + g * 587 + b * 114) > 140000;
-        key_buttons_[i]->setStyleSheet(QString("background-color: rgb(%1,%2,%3); color: %4;")
-                                          .arg(r).arg(g).arg(b).arg(light ? "black" : "white"));
+        const QString style = QString("background-color: rgb(%1,%2,%3); color: %4;")
+                                  .arg(r).arg(g).arg(b).arg(light ? "black" : "white");
+        if(key_buttons_[i]->styleSheet() != style) key_buttons_[i]->setStyleSheet(style);
     }
 }
 
@@ -140,6 +171,13 @@ QMenu* AulaHEPlugin::GetTrayMenu() { return nullptr; }
 
 void AulaHEPlugin::Unload()
 {
+    reconnect_timer_.stop();
+    if(watching_hotplug_)
+    {
+        hid_hotplug_deregister_callback(hotplug_handle_);
+        watching_hotplug_ = false;
+    }
+    hotplug_dispatch_.reset();
     if(preview_timer_) preview_timer_->stop();
     if(registration_.valid())
     {
